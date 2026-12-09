@@ -1,0 +1,3 @@
+-keep class dev.hsr.localswitcher.xposed.** { *; }
+-keep class dev.hsr.localswitcher.provider.** { *; }
+-dontwarn de.robv.android.xposed.**

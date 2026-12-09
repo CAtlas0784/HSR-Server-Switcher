@@ -79,7 +79,7 @@ jobs:
           ./gradlew testReleaseUnitTest assembleRelease --no-daemon
 
           mkdir -p release
-          APP_VER="1.0.0"
+          APP_VER="1.1.0"
           if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
             APP_VER="${GITHUB_REF_NAME#v}"
           fi

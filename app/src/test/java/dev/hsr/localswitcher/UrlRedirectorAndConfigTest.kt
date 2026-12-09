@@ -20,19 +20,31 @@ class UrlRedirectorAndConfigTest {
     }
 
     @Test
-    fun redirectsHoyoverseSdkEndpoints() {
-        val raw = "https://hk4e-sdk-os.hoyoverse.com/hkrpg_global/mdk/shield/api/login"
-        val rewritten = UrlRedirector.rewriteIfMatched(raw, "http://192.168.1.50:21000")
+    fun redirectsCustomUserConfiguredDomainsWithoutHardcoding() {
+        val raw = "https://dispatch.custom-game-example.net/query_gateway?uid=1"
+        val rewritten = UrlRedirector.rewriteIfMatched(
+            raw,
+            "http://127.0.0.1:21000",
+            domains = listOf("custom-game-example.net")
+        )
         assertEquals(
-            "http://192.168.1.50:21000/hkrpg_global/mdk/shield/api/login",
+            "http://127.0.0.1:21000/query_gateway?uid=1",
             rewritten
+        )
+        assertNull(
+            UrlRedirector.rewriteIfMatched(
+                "https://global-prod-official-dispatch.starrails.com/query_dispatch",
+                "http://127.0.0.1:21000",
+                domains = listOf("custom-game-example.net")
+            )
         )
     }
 
     @Test
-    fun leavesNonHoyoverseUrlsUntouched() {
-        assertNull(UrlRedirector.rewriteIfMatched("https://example.com/api", "http://127.0.0.1:21000"))
-        assertNull(UrlRedirector.rewriteIfMatched("http://127.0.0.1:21000/query_dispatch", "http://127.0.0.1:21000"))
+    fun parsesCustomCsvTokensAndNormalizesProbePath() {
+        val tokens = SwitcherConfigStore.parseCsvTokens("pkg.one; pkg.two\npkg.one", "fallback")
+        assertEquals(listOf("pkg.one", "pkg.two"), tokens)
+        assertEquals("/health", SwitcherConfigStore.normalizeProbePath("health"))
     }
 
     @Test

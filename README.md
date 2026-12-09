@@ -9,8 +9,10 @@ Standalone non-root companion Xposed/LSPatch module (`dev.hsr.localswitcher`) fo
 - **Mode Switch (`Official` ⇄ `Local :21000`)**:
   - In **Official** mode, hooks stay idle (passthrough) so the client connects directly to official servers.
   - In **Local** mode, redirects Java HTTP / `OkHttp` / `WebView` requests matching HoYoverse dispatch & SDK domains to the configured local URL and bypasses Java SSL pinning (`TrustManager` / `HostnameVerifier` / `OkHttp CertificatePinner`).
-- **Non-Root `ContentProvider` Config Bridge**:
-  - Exposes live settings via `content://dev.hsr.localswitcher.provider/config` so the hooked game process reads the active mode reliably on Android 11+ without root or `XSharedPreferences`.
+- **Non-Root `ContentProvider` Config & Telemetry Bridge**:
+  - Exposes live settings via `content://dev.hsr.localswitcher.provider/config` (`get_config`) and receives hook telemetry via `call("report_status", ...)` so the **Hook Status** tab displays the hooked package, active mode, intercepted request count, SSL bypass count, loaded native modules, and live logs directly on the device.
+- **Zero-Hardcode Rule Configuration**:
+  - Local Dispatch URL, health probe path, target game packages, and redirect domain rules are all editable directly in the UI.
 - **Configurable Native RVA Patch Profile (`libhsrswitcher.so`)**:
   - Built-in JSON editor and validator for supplying version-specific `libil2cpp.so` RVA hex patches (`arm64-v8a` / `x86_64`) without recompiling the APK.
 - **Built-in No-PC Setup Guide**:

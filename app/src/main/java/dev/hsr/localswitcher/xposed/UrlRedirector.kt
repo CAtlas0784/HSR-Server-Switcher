@@ -1,42 +1,39 @@
 package dev.hsr.localswitcher.xposed
 
+import dev.hsr.localswitcher.config.SwitcherConfigStore
+import dev.hsr.localswitcher.config.SwitcherState
 import java.net.URI
 
 /**
- * Rewrites HoYoverse / Star Rail dispatch and SDK URLs to the configured local base URL.
+ * Rewrites remote game dispatch and SDK URLs matching the configured domain rules to the local base URL.
  */
 object UrlRedirector {
-    private val TARGET_DOMAIN_SUFFIXES = listOf(
-        ".hoyoverse.com",
-        ".starrails.com",
-        ".mihoyo.com",
-        ".bhsr.com",
-        ".hoyolab.com"
-    )
 
-    private val TARGET_EXACT_HOSTS = setOf(
-        "hoyoverse.com",
-        "starrails.com",
-        "mihoyo.com",
-        "bhsr.com"
-    )
-
-    fun shouldRedirectHost(host: String?): Boolean {
+    fun shouldRedirectHost(
+        host: String?,
+        domains: List<String> = SwitcherConfigStore.parseCsvTokens(null, SwitcherState.DEFAULT_DOMAINS_CSV)
+    ): Boolean {
         if (host.isNullOrBlank()) return false
-        val normalized = host.lowercase()
-        if (normalized in TARGET_EXACT_HOSTS) return true
-        return TARGET_DOMAIN_SUFFIXES.any { normalized.endsWith(it) }
+        val normalizedHost = host.lowercase()
+        return domains.any { rawDomain ->
+            val domain = rawDomain.trim().trimStart('.').lowercase()
+            domain.isNotEmpty() && (normalizedHost == domain || normalizedHost.endsWith(".$domain"))
+        }
     }
 
     /**
-     * Rewrites scheme/host/port of matching HoYoverse URLs to [targetBaseUrl] while keeping path and query.
-     * Returns null when the input is not a matching remote endpoint or already points at local loopback.
+     * Rewrites scheme/host/port of matching endpoints to [targetBaseUrl] while keeping path and query.
+     * Returns null when the input is not a matching domain or already points to the target host/port.
      */
-    fun rewriteIfMatched(rawUrl: String?, targetBaseUrl: String): String? {
+    fun rewriteIfMatched(
+        rawUrl: String?,
+        targetBaseUrl: String,
+        domains: List<String> = SwitcherConfigStore.parseCsvTokens(null, SwitcherState.DEFAULT_DOMAINS_CSV)
+    ): String? {
         if (rawUrl.isNullOrBlank()) return null
         val parsed = runCatching { URI(rawUrl.trim()) }.getOrNull() ?: return null
         val host = parsed.host ?: return null
-        if (!shouldRedirectHost(host)) return null
+        if (!shouldRedirectHost(host, domains)) return null
 
         val target = runCatching { URI(targetBaseUrl.trim()) }.getOrNull() ?: return null
         val targetScheme = target.scheme ?: "http"

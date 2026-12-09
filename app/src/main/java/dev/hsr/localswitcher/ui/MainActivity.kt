@@ -1,12 +1,16 @@
 package dev.hsr.localswitcher.ui
 
 import android.app.Activity
+import android.content.ClipData
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
@@ -20,16 +24,22 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import dev.hsr.localswitcher.config.HookTelemetryStore
 import dev.hsr.localswitcher.config.ServerMode
 import dev.hsr.localswitcher.config.SwitcherConfigStore
 import dev.hsr.localswitcher.config.SwitcherState
+import dev.hsr.localswitcher.provider.SwitcherConfigProvider
 import java.net.HttpURLConnection
 import java.net.URL
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.Executors
 
 /**
  * Primary Switcher UI letting non-root users toggle between Official HSR servers and a Local dispatch server,
- * probe local server health, edit optional native patch profiles, and read no-PC LSPatch setup steps.
+ * configure custom domains/packages/probe paths, monitor live Hook Telemetry & Logs reported by the hooked process,
+ * and edit optional native patch profiles.
  */
 class MainActivity : Activity() {
 
@@ -44,16 +54,18 @@ class MainActivity : Activity() {
         val AMBER_COLOR = Color.parseColor("#F6C177")
         val TEXT_PRIMARY = Color.parseColor("#EEF2F8")
         val TEXT_SECONDARY = Color.parseColor("#97A3B8")
-
-        val HSR_PACKAGES = listOf(
-            "com.HoYoverse.hkrpgoversea",
-            "com.miHoYo.hkrpg",
-            "com.HoYoverse.hkrpgoversea.beta",
-            "com.miHoYo.hkrpg.beta"
-        )
     }
 
     private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val telemetryTicker = object : Runnable {
+        override fun run() {
+            if (activeTab == 1) {
+                refreshHookStatusUi()
+                mainHandler.postDelayed(this, 2000L)
+            }
+        }
+    }
 
     private lateinit var state: SwitcherState
     private var activeTab = 0
@@ -63,6 +75,7 @@ class MainActivity : Activity() {
 
     // Tab views & nav
     private lateinit var switcherTabView: View
+    private lateinit var statusTabView: View
     private lateinit var patchesTabView: View
     private lateinit var guideTabView: View
     private lateinit var tabButtons: Array<Button>
@@ -72,12 +85,21 @@ class MainActivity : Activity() {
     private lateinit var localBtn: Button
     private lateinit var activeRouteText: TextView
     private lateinit var targetUrlInput: EditText
+    private lateinit var probePathInput: EditText
+    private lateinit var domainsCsvInput: EditText
+    private lateinit var packagesCsvInput: EditText
     private lateinit var hookJavaCheck: CheckBox
     private lateinit var sslUnpinCheck: CheckBox
     private lateinit var hookWebViewCheck: CheckBox
     private lateinit var serverProbeText: TextView
     private lateinit var envSummaryText: TextView
     private lateinit var launchGameBtn: Button
+
+    // Hook Status tab controls
+    private lateinit var hookBadgeText: TextView
+    private lateinit var hookMetaText: TextView
+    private lateinit var hookLogText: TextView
+    private lateinit var hookLogScroll: ScrollView
 
     // Native patches tab controls
     private lateinit var patchesJsonInput: EditText
@@ -96,10 +118,26 @@ class MainActivity : Activity() {
         setContentView(buildRootView())
         bindStateToUi()
         refreshEnvironmentInfo()
+        refreshHookStatusUi()
         probeLocalServer()
     }
 
+    override fun onResume() {
+        super.onResume()
+        refreshHookStatusUi()
+        if (activeTab == 1) {
+            mainHandler.removeCallbacks(telemetryTicker)
+            mainHandler.postDelayed(telemetryTicker, 2000L)
+        }
+    }
+
+    override fun onPause() {
+        mainHandler.removeCallbacks(telemetryTicker)
+        super.onPause()
+    }
+
     override fun onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null)
         ioExecutor.shutdownNow()
         super.onDestroy()
     }
@@ -138,7 +176,7 @@ class MainActivity : Activity() {
             setTypeface(Typeface.DEFAULT_BOLD, Typeface.BOLD)
         }
         val subtitleText = TextView(this).apply {
-            text = "Official <-> Local Switcher · LSPatch Module"
+            text = "Official <-> Local Switcher · Live Telemetry"
             textSize = 12f
             setTextColor(TEXT_SECONDARY)
         }
@@ -159,10 +197,12 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
         switcherTabView = buildSwitcherTab()
+        statusTabView = buildHookStatusTab()
         patchesTabView = buildPatchesTab()
         guideTabView = buildGuideTab()
 
         contentHost.addView(switcherTabView)
+        contentHost.addView(statusTabView)
         contentHost.addView(patchesTabView)
         contentHost.addView(guideTabView)
         root.addView(contentHost)
@@ -175,12 +215,13 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
             setBackgroundColor(SURFACE_COLOR)
-            setPadding(dp(8), dp(8), dp(8), dp(8))
+            setPadding(dp(6), dp(8), dp(6), dp(8))
         }
         tabButtons = arrayOf(
             createTabButton("Switcher", 0),
-            createTabButton("Native Patch", 1),
-            createTabButton("No-PC Guide", 2)
+            createTabButton("Hook Status", 1),
+            createTabButton("Native", 2),
+            createTabButton("Guide", 3)
         )
         tabButtons.forEach { tabBar.addView(it) }
         root.addView(tabBar)
@@ -235,34 +276,23 @@ class MainActivity : Activity() {
         modeCard.addView(activeRouteText)
         body.addView(modeCard)
 
-        // Target URL & Hook Options Card
-        val cfgCard = createCard("Redirection & SSL Settings")
-        val urlLabel = TextView(this).apply {
-            text = "Local Dispatch Base URL"
-            textSize = 12f
-            setTextColor(TEXT_SECONDARY)
-        }
-        cfgCard.addView(urlLabel)
+        // Configurable Redirection Rules Card (zero hardcoded lock-in)
+        val cfgCard = createCard("Redirection & Target Rules")
+        cfgCard.addView(makeFieldLabel("Local Dispatch Base URL"))
+        targetUrlInput = makeStyledEditText(SwitcherState.DEFAULT_LOCAL_URL, singleLine = true)
+        cfgCard.addView(targetUrlInput, fieldLayoutParams())
 
-        targetUrlInput = EditText(this).apply {
-            hint = SwitcherState.DEFAULT_LOCAL_URL
-            textSize = 13f
-            setSingleLine(true)
-            setTextColor(TEXT_PRIMARY)
-            setHintTextColor(TEXT_SECONDARY)
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            background = makeRoundedDrawable(BG_COLOR, BORDER_COLOR, 10)
-        }
-        cfgCard.addView(
-            targetUrlInput,
-            LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply {
-                topMargin = dp(6)
-                bottomMargin = dp(10)
-            }
-        )
+        cfgCard.addView(makeFieldLabel("Health Probe Path"))
+        probePathInput = makeStyledEditText(SwitcherState.DEFAULT_PROBE_PATH, singleLine = true)
+        cfgCard.addView(probePathInput, fieldLayoutParams())
+
+        cfgCard.addView(makeFieldLabel("Redirect Domains (comma-separated)"))
+        domainsCsvInput = makeStyledEditText(SwitcherState.DEFAULT_DOMAINS_CSV, singleLine = false)
+        cfgCard.addView(domainsCsvInput, fieldLayoutParams())
+
+        cfgCard.addView(makeFieldLabel("Target Game Packages (comma-separated)"))
+        packagesCsvInput = makeStyledEditText(SwitcherState.DEFAULT_PACKAGES_CSV, singleLine = false)
+        cfgCard.addView(packagesCsvInput, fieldLayoutParams())
 
         hookJavaCheck = CheckBox(this).apply {
             text = "Redirect Java HTTP / OkHttp requests"
@@ -283,7 +313,7 @@ class MainActivity : Activity() {
         cfgCard.addView(sslUnpinCheck)
         cfgCard.addView(hookWebViewCheck)
 
-        val saveBtn = makeActionButton("Save Redirect Config", SURFACE_ALT_COLOR, TEXT_PRIMARY, BORDER_COLOR).apply {
+        val saveBtn = makeActionButton("Save Config & Rules", SURFACE_ALT_COLOR, TEXT_PRIMARY, BORDER_COLOR).apply {
             setOnClickListener { saveSwitcherInputs() }
         }
         cfgCard.addView(
@@ -297,7 +327,7 @@ class MainActivity : Activity() {
         // Live Server Health & Client Launch Card
         val statusCard = createCard("Local Dispatch & Client Status")
         serverProbeText = TextView(this).apply {
-            text = "Checking http://127.0.0.1:21000/query_dispatch..."
+            text = "Checking..."
             textSize = 12.5f
             setTextColor(TEXT_SECONDARY)
         }
@@ -345,6 +375,89 @@ class MainActivity : Activity() {
 
         scroll.addView(body)
         return scroll
+    }
+
+    private fun buildHookStatusTab(): View {
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+        }
+
+        val summaryCard = createCard("Hook Runtime Telemetry")
+        hookBadgeText = TextView(this).apply {
+            text = "NO REPORT YET"
+            textSize = 13f
+            setTypeface(Typeface.DEFAULT_BOLD, Typeface.BOLD)
+            setTextColor(AMBER_COLOR)
+        }
+        summaryCard.addView(
+            hookBadgeText,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(6) }
+        )
+
+        hookMetaText = TextView(this).apply {
+            textSize = 12f
+            setTextColor(TEXT_PRIMARY)
+            setLineSpacing(dp(3).toFloat(), 1f)
+        }
+        summaryCard.addView(hookMetaText)
+        layout.addView(summaryCard)
+
+        val logHeaderRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) }
+        }
+        val logTitle = TextView(this).apply {
+            text = "Live Hook Log"
+            textSize = 14f
+            setTextColor(ACCENT_CYAN)
+            setTypeface(Typeface.DEFAULT_BOLD, Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val refreshBtn = makeSmallButton("Refresh").apply {
+            setOnClickListener { refreshHookStatusUi() }
+        }
+        val clearBtn = makeSmallButton("Clear").apply {
+            setOnClickListener {
+                HookTelemetryStore.clear(this@MainActivity)
+                refreshHookStatusUi()
+            }
+        }
+        logHeaderRow.addView(logTitle)
+        logHeaderRow.addView(
+            refreshBtn,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                .apply { rightMargin = dp(6) }
+        )
+        logHeaderRow.addView(clearBtn)
+        layout.addView(logHeaderRow)
+
+        hookLogScroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            background = makeRoundedDrawable(Color.parseColor("#0A0C12"), BORDER_COLOR, 10)
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+        }
+        hookLogText = TextView(this).apply {
+            textSize = 11f
+            typeface = Typeface.MONOSPACE
+            setTextColor(Color.parseColor("#D4DCEB"))
+            setTextIsSelectable(true)
+        }
+        hookLogScroll.addView(hookLogText)
+        layout.addView(hookLogScroll)
+
+        return layout
     }
 
     private fun buildPatchesTab(): View {
@@ -443,14 +556,14 @@ class MainActivity : Activity() {
                 "   • ใช้แอป AntiSplit M รวมไฟล์ .apkm / แอปเกมที่ติดตั้งอยู่ให้เป็นไฟล์ base.apk เดียว\n\n" +
                 "2. สำรองข้อมูลเกม (~20+ GB) ก่อนถอนตัวเดิม:\n" +
                 "   • เปิด Wireless Debugging เพื่อเชื่อม Shizuku จากในมือถือเอง\n" +
-                "   • ใช้แอปจัดการไฟล์ที่รองรับ Shizuku ย้าย/คัดลอก Android/data/com.HoYoverse.hkrpgoversea ออกมาเก็บไว้ข้างนอกก่อน\n\n" +
+                "   • ใช้แอปจัดการไฟล์ที่รองรับ Shizuku ย้าย/คัดลอก Android/data/<package> ออกมาเก็บไว้ข้างนอกก่อน\n\n" +
                 "3. ฝังโมดูล Switcher ด้วย LSPatch (ทำครั้งเดียว):\n" +
                 "   • เปิดแอป LSPatch บนมือถือ เลือกไฟล์ APK เกมที่รวมไว้แล้ว\n" +
                 "   • เลือกโหมด Integrated (ฝังตัวโมดูล Switcher APK นี้เข้าไป) หรือ Local (เชื่อมผ่าน LSPatch Manager)\n" +
                 "   • ถอนการติดตั้งเกมเดิม ติดตั้ง APK ที่ Patch แล้ว และย้ายโฟลเดอร์ Android/data กลับเข้าที่เดิม\n\n" +
-                "4. สลับเซิร์ฟ Official <-> Local 21000:\n" +
-                "   • เล่นเซิร์ฟจริง: กดปุ่ม Official แล้วเปิดเกมตามปกติ\n" +
-                "   • เล่นเซิร์ฟ Local: เปิดแอปเซิร์ฟเวอร์ปลายทางบนพอร์ต 21000 -> กดปุ่ม Local :21000 ในแอปนี้แล้วเปิดเกม"
+                "4. สลับเซิร์ฟและเช็ก Hook Status:\n" +
+                "   • เลือก Official หรือ Local :21000 แล้วกดปุ่ม Launch Game จากแอปนี้ (ช่วยส่งสิทธิ์เชื่อม Config บน Android 11+)\n" +
+                "   • เปิดแท็บ Hook Status เพื่อดูว่าเกมโหลดโมดูลติดไหม อ่านได้โหมดอะไร และดักจับ Request ไปกี่ครั้งแล้ว"
             textSize = 12.5f
             setTextColor(TEXT_PRIMARY)
             setLineSpacing(dp(4).toFloat(), 1f)
@@ -458,10 +571,10 @@ class MainActivity : Activity() {
         guideCard.addView(guideBody)
         body.addView(guideCard)
 
-        val bridgeCard = createCard("ContentProvider Config URI")
+        val bridgeCard = createCard("ContentProvider Config & Telemetry URI")
         val bridgeText = TextView(this).apply {
             text = "content://dev.hsr.localswitcher.provider/config\n" +
-                "ตัวโมดูลในโปรเซสเกมจะอ่านโหมดล่าสุดจาก URI นี้อัตโนมัติทุกครั้งที่เปิดเกม"
+                "Methods: get_config | report_status | clear_telemetry"
             textSize = 12f
             typeface = Typeface.MONOSPACE
             setTextColor(TEXT_SECONDARY)
@@ -480,12 +593,16 @@ class MainActivity : Activity() {
             state.copy(
                 mode = mode,
                 targetBaseUrl = targetUrlInput.text?.toString() ?: state.targetBaseUrl,
+                probePath = probePathInput.text?.toString() ?: state.probePath,
+                targetDomainsCsv = domainsCsvInput.text?.toString() ?: state.targetDomainsCsv,
+                targetPackagesCsv = packagesCsvInput.text?.toString() ?: state.targetPackagesCsv,
                 hookJavaNetwork = hookJavaCheck.isChecked,
                 sslUnpinning = sslUnpinCheck.isChecked,
                 hookWebView = hookWebViewCheck.isChecked
             )
         )
         bindStateToUi()
+        refreshEnvironmentInfo()
         val label = if (mode == ServerMode.LOCAL) "Switched to Local (${state.targetBaseUrl})" else "Switched to Official"
         Toast.makeText(this, "$label · Restart game if open.", Toast.LENGTH_SHORT).show()
     }
@@ -495,14 +612,18 @@ class MainActivity : Activity() {
             this,
             state.copy(
                 targetBaseUrl = targetUrlInput.text?.toString() ?: SwitcherState.DEFAULT_LOCAL_URL,
+                probePath = probePathInput.text?.toString() ?: SwitcherState.DEFAULT_PROBE_PATH,
+                targetDomainsCsv = domainsCsvInput.text?.toString() ?: SwitcherState.DEFAULT_DOMAINS_CSV,
+                targetPackagesCsv = packagesCsvInput.text?.toString() ?: SwitcherState.DEFAULT_PACKAGES_CSV,
                 hookJavaNetwork = hookJavaCheck.isChecked,
                 sslUnpinning = sslUnpinCheck.isChecked,
                 hookWebView = hookWebViewCheck.isChecked
             )
         )
         bindStateToUi()
+        refreshEnvironmentInfo()
         probeLocalServer()
-        Toast.makeText(this, "Saved Switcher config.", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "Saved Switcher config & rules.", Toast.LENGTH_SHORT).show()
     }
 
     private fun saveNativeProfile() {
@@ -523,7 +644,7 @@ class MainActivity : Activity() {
 
     private fun bindStateToUi() {
         val isLocal = state.mode == ServerMode.LOCAL
-        modeBadge.text = if (isLocal) "LOCAL :21000" else "OFFICIAL"
+        modeBadge.text = if (isLocal) "LOCAL" else "OFFICIAL"
         modeBadge.setTextColor(if (isLocal) GREEN_COLOR else AMBER_COLOR)
         modeBadge.background = makeRoundedDrawable(
             SURFACE_ALT_COLOR,
@@ -536,7 +657,7 @@ class MainActivity : Activity() {
             localBtn.setTextColor(Color.parseColor("#081018"))
             officialBtn.background = makeRoundedDrawable(SURFACE_ALT_COLOR, BORDER_COLOR, 12)
             officialBtn.setTextColor(TEXT_PRIMARY)
-            activeRouteText.text = "Active Mode: LOCAL\nTraffic matching game dispatch/SDK domains redirects to ${state.targetBaseUrl}."
+            activeRouteText.text = "Active Mode: LOCAL\nTraffic matching ${state.targetDomains.size} domain rule(s) redirects to ${state.targetBaseUrl}."
             activeRouteText.setTextColor(GREEN_COLOR)
         } else {
             officialBtn.background = makeRoundedDrawable(AMBER_COLOR, AMBER_COLOR, 12)
@@ -547,9 +668,11 @@ class MainActivity : Activity() {
             activeRouteText.setTextColor(TEXT_SECONDARY)
         }
 
-        if (!targetUrlInput.hasFocus()) {
-            targetUrlInput.setText(state.targetBaseUrl)
-        }
+        if (!targetUrlInput.hasFocus()) targetUrlInput.setText(state.targetBaseUrl)
+        if (!probePathInput.hasFocus()) probePathInput.setText(state.probePath)
+        if (!domainsCsvInput.hasFocus()) domainsCsvInput.setText(state.targetDomainsCsv)
+        if (!packagesCsvInput.hasFocus()) packagesCsvInput.setText(state.targetPackagesCsv)
+
         hookJavaCheck.isChecked = state.hookJavaNetwork
         sslUnpinCheck.isChecked = state.sslUnpinning
         hookWebViewCheck.isChecked = state.hookWebView
@@ -571,16 +694,51 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun refreshHookStatusUi() {
+        val telemetry = HookTelemetryStore.load(this)
+        if (telemetry.lastEventTimeMs <= 0L || telemetry.packageName.isEmpty()) {
+            hookBadgeText.text = "NO HOOK REPORT YET"
+            hookBadgeText.setTextColor(AMBER_COLOR)
+            hookMetaText.text =
+                "Waiting for a hooked game process to report via SwitcherConfigProvider.call(report_status).\n" +
+                "Tip: Patch the game with LSPatch, switch mode, then tap Launch Game."
+            hookLogText.text = "(no events recorded yet)"
+            return
+        }
+
+        val isLocal = telemetry.appliedMode.equals(ServerMode.LOCAL.wireValue, ignoreCase = true)
+        hookBadgeText.text = if (isLocal) "HOOK ACTIVE · LOCAL" else "HOOK ACTIVE · OFFICIAL (PASSTHROUGH)"
+        hookBadgeText.setTextColor(if (isLocal) GREEN_COLOR else ACCENT_CYAN)
+
+        val timeFormatted = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date(telemetry.lastEventTimeMs))
+        hookMetaText.text = buildString {
+            appendLine("• Hooked Package: ${telemetry.packageName} (PID ${telemetry.pid})")
+            appendLine("• Mode Applied: ${telemetry.appliedMode.uppercase()} (${telemetry.targetBaseUrl})")
+            appendLine("• Intercepted Requests: ${telemetry.redirectCount} · SSL Bypasses: ${telemetry.sslBypassCount}")
+            appendLine("• Native Modules: ${telemetry.nativeLoadedModules.ifEmpty { "none observed yet" }}")
+            appendLine("• Native Patches: applied=${telemetry.nativePatchesApplied}, failed=${telemetry.nativePatchesFailed}")
+            appendLine("• Last Redirect: ${telemetry.lastRedirectUrl.ifEmpty { "-" }}")
+            append("• Last Update: $timeFormatted")
+        }
+
+        hookLogText.text = if (telemetry.recentLogs.isEmpty()) {
+            "(no log lines)"
+        } else {
+            telemetry.recentLogs.joinToString("\n")
+        }
+        hookLogScroll.post { hookLogScroll.fullScroll(View.FOCUS_DOWN) }
+    }
+
     private fun refreshEnvironmentInfo() {
-        val hsrPkg = HSR_PACKAGES.firstOrNull { isPackageInstalled(it) }
+        val installedGame = state.targetPackages.firstOrNull { isPackageInstalled(it) }
         val lspatchInstalled = isPackageInstalled("org.lsposed.lspatch")
         val lsposedInstalled = isPackageInstalled("org.lsposed.manager")
 
-        launchGameBtn.isEnabled = hsrPkg != null
-        launchGameBtn.text = if (hsrPkg != null) "Launch Game" else "Game Not Installed"
+        launchGameBtn.isEnabled = installedGame != null
+        launchGameBtn.text = if (installedGame != null) "Launch Game" else "Game Not Installed"
 
         envSummaryText.text = buildString {
-            appendLine("• Game Client: ${hsrPkg ?: "Not found on device"}")
+            appendLine("• Game Client: ${installedGame ?: "Not found on device"}")
             append("• Hook Manager: ${when {
                 lspatchInstalled -> "LSPatch detected"
                 lsposedInstalled -> "LSPosed detected"
@@ -591,12 +749,13 @@ class MainActivity : Activity() {
 
     private fun probeLocalServer() {
         val baseUrl = state.targetBaseUrl
-        serverProbeText.text = "Probing $baseUrl/query_dispatch..."
+        val probeUrl = "$baseUrl${state.probePath}"
+        serverProbeText.text = "Probing $probeUrl..."
         serverProbeText.setTextColor(TEXT_SECONDARY)
 
         ioExecutor.execute {
             val result = try {
-                val url = URL("$baseUrl/query_dispatch")
+                val url = URL(probeUrl)
                 val conn = (url.openConnection() as HttpURLConnection).apply {
                     connectTimeout = 2000
                     readTimeout = 2000
@@ -611,10 +770,10 @@ class MainActivity : Activity() {
 
             runOnUiThread {
                 if (result) {
-                    serverProbeText.text = "Local Server ONLINE at $baseUrl"
+                    serverProbeText.text = "Local Server ONLINE at $probeUrl"
                     serverProbeText.setTextColor(GREEN_COLOR)
                 } else {
-                    serverProbeText.text = "Local Server OFFLINE at $baseUrl"
+                    serverProbeText.text = "Local Server OFFLINE at $probeUrl"
                     serverProbeText.setTextColor(AMBER_COLOR)
                 }
             }
@@ -622,8 +781,8 @@ class MainActivity : Activity() {
     }
 
     private fun launchInstalledGame() {
-        val pkg = HSR_PACKAGES.firstOrNull { isPackageInstalled(it) } ?: run {
-            Toast.makeText(this, "No Honkai: Star Rail client installed.", Toast.LENGTH_SHORT).show()
+        val pkg = state.targetPackages.firstOrNull { isPackageInstalled(it) } ?: run {
+            Toast.makeText(this, "No matching game client installed.", Toast.LENGTH_SHORT).show()
             return
         }
         val intent = packageManager.getLaunchIntentForPackage(pkg)
@@ -631,6 +790,9 @@ class MainActivity : Activity() {
             Toast.makeText(this, "Cannot resolve launch intent for $pkg", Toast.LENGTH_SHORT).show()
             return
         }
+        // Grant temporary URI visibility so Android 11+ allows the target app to query/call SwitcherConfigProvider.
+        intent.clipData = ClipData.newRawUri("config", SwitcherConfigProvider.CONFIG_URI)
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         startActivity(intent)
     }
 
@@ -651,8 +813,9 @@ class MainActivity : Activity() {
     private fun switchTab(index: Int) {
         activeTab = index
         switcherTabView.visibility = if (index == 0) View.VISIBLE else View.GONE
-        patchesTabView.visibility = if (index == 1) View.VISIBLE else View.GONE
-        guideTabView.visibility = if (index == 2) View.VISIBLE else View.GONE
+        statusTabView.visibility = if (index == 1) View.VISIBLE else View.GONE
+        patchesTabView.visibility = if (index == 2) View.VISIBLE else View.GONE
+        guideTabView.visibility = if (index == 3) View.VISIBLE else View.GONE
 
         tabButtons.forEachIndexed { i, btn ->
             val selected = i == index
@@ -662,6 +825,12 @@ class MainActivity : Activity() {
                 if (selected) ACCENT_CYAN else Color.TRANSPARENT,
                 10
             )
+        }
+
+        mainHandler.removeCallbacks(telemetryTicker)
+        if (index == 1) {
+            refreshHookStatusUi()
+            mainHandler.postDelayed(telemetryTicker, 2000L)
         }
     }
 
@@ -691,10 +860,37 @@ class MainActivity : Activity() {
         return card
     }
 
+    private fun makeFieldLabel(text: String): TextView =
+        TextView(this).apply {
+            this.text = text
+            textSize = 12f
+            setTextColor(TEXT_SECONDARY)
+        }
+
+    private fun makeStyledEditText(hintText: String, singleLine: Boolean): EditText =
+        EditText(this).apply {
+            hint = hintText
+            textSize = 12.5f
+            setSingleLine(singleLine)
+            setTextColor(TEXT_PRIMARY)
+            setHintTextColor(TEXT_SECONDARY)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = makeRoundedDrawable(BG_COLOR, BORDER_COLOR, 10)
+        }
+
+    private fun fieldLayoutParams(): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply {
+            topMargin = dp(4)
+            bottomMargin = dp(10)
+        }
+
     private fun createTabButton(label: String, index: Int): Button =
         Button(this).apply {
             text = label
-            textSize = 13f
+            textSize = 12f
             isAllCaps = false
             setTypeface(Typeface.DEFAULT_BOLD, Typeface.BOLD)
             layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f)
@@ -709,6 +905,18 @@ class MainActivity : Activity() {
             setTypeface(Typeface.DEFAULT_BOLD, Typeface.BOLD)
             setTextColor(fg)
             background = makeRoundedDrawable(bg, stroke, 12)
+        }
+
+    private fun makeSmallButton(text: String): Button =
+        Button(this).apply {
+            this.text = text
+            textSize = 12f
+            isAllCaps = false
+            setTextColor(TEXT_PRIMARY)
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            minimumWidth = 0
+            minimumHeight = 0
+            background = makeRoundedDrawable(SURFACE_ALT_COLOR, BORDER_COLOR, 8)
         }
 
     private fun makeRoundedDrawable(fill: Int, stroke: Int, radiusDp: Int): GradientDrawable =
